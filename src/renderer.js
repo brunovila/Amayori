@@ -515,6 +515,7 @@ btnStartDownloadQueue.addEventListener('click', async () => {
     
     const transcodeVal = document.getElementById('chk-transcode').checked;
     const nvencVal = document.getElementById('chk-nvenc').checked;
+    const audioOnlyVal = document.getElementById('chk-audio-only').checked;
     const concurrencyVal = parseInt(document.getElementById('concurrency-range').value);
     
     // Reset state map
@@ -572,6 +573,7 @@ btnStartDownloadQueue.addEventListener('click', async () => {
     // Start active downloads count
     document.getElementById('stat-downloading-count').innerText = lessonsToDownload.length;
     
+
     // Invoke main process
     const result = await window.api.startDownload({
         courseTitle: scrapedCourse.title,
@@ -579,6 +581,7 @@ btnStartDownloadQueue.addEventListener('click', async () => {
         subtitleLangs: subLangs,
         transcode: transcodeVal,
         useNvenc: nvencVal,
+        audioOnly: audioOnlyVal,
         concurrency: concurrencyVal
     });
     
@@ -850,6 +853,7 @@ function redownloadSingleFile(courseTitle, sectionTitle, unitTitle, fileName) {
     
     const transcodeVal = document.getElementById('chk-transcode').checked;
     const nvencVal = document.getElementById('chk-nvenc').checked;
+    const audioOnlyVal = document.getElementById('chk-audio-only').checked;
     
     // Create UI item in the active queue
     activeQueueContainer.classList.remove('hidden');
@@ -890,7 +894,8 @@ function redownloadSingleFile(courseTitle, sectionTitle, unitTitle, fileName) {
         lesson: matchedLesson,
         subtitleLangs: subLangs,
         transcode: transcodeVal,
-        useNvenc: nvencVal
+        useNvenc: nvencVal,
+        audioOnly: audioOnlyVal
     });
 }
 

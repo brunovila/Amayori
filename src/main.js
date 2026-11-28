@@ -1,9 +1,10 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, session, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { spawn, exec, execSync } = require('child_process');
+const { spawn, exec, execSync, execFile } = require('child_process');
 const util = require('util');
 const execPromise = util.promisify(exec);
+const execFilePromise = util.promisify(execFile);
 
 let mainWindow = null;
 let settings = {};
@@ -689,6 +690,7 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
 
             const unitDetails = await tempWin.webContents.executeJavaScript(`(() => {
                 const data = window.__INITIAL_PROPS__;
+
                 let sectionEl = document.querySelector('h2.h3.course-header-new__subtitle, h2.course-header-new__subtitle, .course-header-new__subtitle');
                 let section = sectionEl ? sectionEl.innerText.trim() : 'General';
                 
@@ -705,7 +707,6 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
                 }
                 return { section, videos };
             })()`);
-
             finalUnits.push({
                 index: i + 1,
                 title: unit.title.replace(/[/\\?%*:|"<>]/g, '-'),
@@ -713,6 +714,8 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
                 videos: unitDetails.videos
             });
         }
+
+
 
         // Fetch Final Project video from API if credentials are available
         if (finalProjectId && settings._credentials_) {
@@ -731,7 +734,6 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
                         if (finalVideoRelation && finalVideoRelation.data && finalVideoRelation.data.id) {
                             const videoId = finalVideoRelation.data.id;
                             const videoData = await fetchFromApi(`https://api.domestika.org/api/videos/${videoId}?with_server_timing=true`, 'video.v1', accessToken);
-                            
                             if (videoData && videoData.data && videoData.data.attributes && videoData.data.attributes.playbackUrl) {
                                 finalUnits.push({
                                     index: finalUnits.length + 1,
@@ -777,6 +779,7 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
 let activeProcesses = [];
 let activeQueue = [];
 let isDownloading = false;
+let audioOnlyMode = false; // Download only the Spanish audio track (.m4a)
 
 ipcMain.handle('start-download', async (event, params) => {
     if (isDownloading) {
@@ -784,7 +787,8 @@ ipcMain.handle('start-download', async (event, params) => {
         return { success: false, error: 'Queue is already running.' };
     }
 
-    const { courseTitle, lessons, subtitleLangs, transcode, useNvenc, concurrency } = params;
+    const { courseTitle, lessons, subtitleLangs, transcode, useNvenc, concurrency, audioOnly } = params;
+    audioOnlyMode = !!audioOnly;
     activeQueue = [...lessons]; // Array of { id, unitTitle, sectionTitle, videoTitle, playbackURL, index }
     isDownloading = true;
     activeProcesses = [];
@@ -814,7 +818,8 @@ ipcMain.handle('stop-download', () => {
 
 ipcMain.handle('redownload-lesson', async (event, params) => {
     // Redownload single file helper
-    const { courseTitle, lesson, subtitleLangs, transcode, useNvenc } = params;
+    const { courseTitle, lesson, subtitleLangs, transcode, useNvenc, audioOnly } = params;
+    if (!isDownloading) audioOnlyMode = !!audioOnly;
     logToUI(`Starting redownload for lesson: ${lesson.videoTitle}`);
     
     // Push single lesson to the queue
@@ -924,83 +929,121 @@ function downloadTaskPromise(task, courseTitle, subtitleLangs, transcode, useNve
             return;
         }
 
-        const args = [
-            task.playbackURL,
-            '-sv', 'res="1080*":for=best',
+        // Domestika serves each audio track as its own playlist:
+        // .../videos/000/043/088/<hash>/audios/es/playlist.m3u8?<ts>
+        // (the master playlist declares an audio group but lists no tracks)
+        const urlMatch = /^(https?:\/\/[^?]*\/videos\/\d+\/\d+\/\d+\/[0-9a-f]{32}\/)([^?]*)(\?.*)?$/.exec(task.playbackURL);
+        const spanishAudioUrl = urlMatch
+            ? `${urlMatch[1]}audios/es/playlist.m3u8${urlMatch[3] || ''}`
+            : null;
+
+        const baseArgs = (url, name) => [
+            url,
             '--save-dir', saveDir,
             '--tmp-dir', saveDir,
-            '--save-name', saveName
+            '--save-name', name
         ];
 
-        // Add subtitles
-        if (subtitleLangs && subtitleLangs.length > 0) {
-            args.push('--auto-subtitle-fix');
-            args.push('--sub-format', 'SRT');
-            
-            let subRegex = '';
-            if (subtitleLangs.includes('all')) {
-                subRegex = 'all';
-            } else {
-                subRegex = `lang=${subtitleLangs.join('|')}:for=all`;
-            }
-            args.push('--select-subtitle', subRegex);
-        }
+        // Runs N_m3u8DL-RE, mapping its 0-100% progress into [from, to]
+        const runDownloader = (args, status, from, to) => new Promise((res, rej) => {
+            const child = spawn(binaryPath, [...args, '--no-ansi-color'], { cwd: getBinaryDir() });
+            activeProcesses.push(child);
 
-        args.push('--no-ansi-color');
+            let progress = 0;
+            let speed = '';
+            let eta = '';
 
-        const child = spawn(binaryPath, args, { cwd: getBinaryDir() });
-        activeProcesses.push(child);
+            const parseOutput = (data) => {
+                const text = data.toString();
+                const percentMatch = /(\d+(?:\.\d+)?)%/.exec(text);
+                if (percentMatch) progress = parseFloat(percentMatch[1]);
+                const speedMatch = /(\d+(?:\.\d+)?\s*(?:MB\/s|KB\/s|Mbps|Kbps))/.exec(text);
+                if (speedMatch) speed = speedMatch[1];
+                const etaMatch = /ETA\s*([\d:hms]+)/i.exec(text);
+                if (etaMatch) eta = etaMatch[1];
 
-        let progress = 0;
-        let speed = '';
-        let eta = '';
+                if (mainWindow) {
+                    mainWindow.webContents.send('download-progress', {
+                        id: task.id,
+                        status,
+                        progress: from + (to - from) * progress / 100,
+                        speed,
+                        eta
+                    });
+                }
+            };
 
-        const parseOutput = (data) => {
-            const text = data.toString();
-            
-            // Extract percentage e.g. "45.23%"
-            const percentMatch = /(\d+(?:\.\d+)?)%/.exec(text);
-            if (percentMatch) {
-                progress = parseFloat(percentMatch[1]);
-            }
-            
-            // Extract speed e.g. "1.52MB/s"
-            const speedMatch = /(\d+(?:\.\d+)?\s*(?:MB\/s|KB\/s|Mbps|Kbps))/.exec(text);
-            if (speedMatch) {
-                speed = speedMatch[1];
-            }
-            
-            // Extract ETA e.g. "00:00:23"
-            const etaMatch = /ETA\s*([\d:hms]+)/i.exec(text);
-            if (etaMatch) {
-                eta = etaMatch[1];
-            }
+            child.stdout.on('data', parseOutput);
+            child.stderr.on('data', parseOutput);
+            child.on('close', (code) => {
+                activeProcesses = activeProcesses.filter(p => p !== child);
+                if (code !== 0) rej(new Error(`N_m3u8DL-RE exited with code ${code}`));
+                else res();
+            });
+            child.on('error', (err) => {
+                activeProcesses = activeProcesses.filter(p => p !== child);
+                rej(err);
+            });
+        });
 
-            if (mainWindow) {
-                mainWindow.webContents.send('download-progress', {
-                    id: task.id,
-                    status: 'Downloading...',
-                    progress,
-                    speed,
-                    eta
-                });
-            }
-        };
+        (async () => {
+            try {
+                if (audioOnlyMode) {
+                    // Spanish audio only (.m4a)
+                    const args = baseArgs(spanishAudioUrl || task.playbackURL, saveName);
+                    if (!spanishAudioUrl) args.push('-dv', 'for=all', '-sa', 'lang="es|spa":for=best');
+                    await runDownloader(args, 'Downloading audio...', 0, 100);
+                    resolve();
+                    return;
+                }
 
-        child.stdout.on('data', parseOutput);
-        child.stderr.on('data', parseOutput);
+                // Video (+ subtitles)
+                const args = [...baseArgs(task.playbackURL, saveName), '-sv', 'res="1080*":for=best'];
+                if (!spanishAudioUrl) args.push('-sa', 'lang="es|spa":for=best');
+                if (subtitleLangs && subtitleLangs.length > 0) {
+                    args.push('--auto-subtitle-fix', '--sub-format', 'SRT');
+                    args.push('--select-subtitle', subtitleLangs.includes('all')
+                        ? 'all'
+                        : `lang=${subtitleLangs.join('|')}:for=all`);
+                }
+                await runDownloader(args, 'Downloading video...', 0, spanishAudioUrl ? 85 : 100);
 
-        child.on('close', async (code) => {
-            // Remove from active processes list
-            activeProcesses = activeProcesses.filter(p => p !== child);
-
-            if (code !== 0) {
-                reject(new Error(`N_m3u8DL-RE exited with code ${code}`));
+                // Spanish audio track, muxed into the video
+                if (spanishAudioUrl) {
+                    const videoFile = path.join(saveDir, `${saveName}.mp4`);
+                    const audioName = `${saveName}.es-audio`;
+                    const audioFile = path.join(saveDir, `${audioName}.m4a`);
+                    const muxFile = path.join(saveDir, `${saveName}.es-mux.mp4`);
+                    try {
+                        await runDownloader(baseArgs(spanishAudioUrl, audioName), 'Downloading Spanish audio...', 85, 95);
+                        if (mainWindow) {
+                            mainWindow.webContents.send('download-progress', {
+                                id: task.id, status: 'Muxing Spanish audio...', progress: 96, speed: '', eta: ''
+                            });
+                        }
+                        await execFilePromise('ffmpeg', [
+                            '-y', '-i', videoFile, '-i', audioFile,
+                            '-map', '0:v:0', '-map', '1:a:0',
+                            '-c', 'copy', '-disposition:a:0', 'default',
+                            muxFile
+                        ]);
+                        fs.unlinkSync(videoFile);
+                        fs.renameSync(muxFile, videoFile);
+                        logToUI(`Spanish audio added to ${task.videoTitle}`);
+                    } catch (audioErr) {
+                        logToUI(`Could not add Spanish audio to ${task.videoTitle}: ${audioErr.message} (kept original audio)`);
+                        if (fs.existsSync(muxFile)) fs.unlinkSync(muxFile);
+                    } finally {
+                        if (fs.existsSync(audioFile)) fs.unlinkSync(audioFile);
+                    }
+                }
+            } catch (err) {
+                reject(err);
                 return;
             }
 
             // Perform transcoding if requested
-            if (transcode) {
+            if (transcode && !audioOnlyMode) {
                 try {
                     if (mainWindow) {
                         mainWindow.webContents.send('download-progress', {
@@ -1040,12 +1083,7 @@ function downloadTaskPromise(task, courseTitle, subtitleLangs, transcode, useNve
             }
 
             resolve();
-        });
-
-        child.on('error', (err) => {
-            activeProcesses = activeProcesses.filter(p => p !== child);
-            reject(err);
-        });
+        })();
     });
 }
 
