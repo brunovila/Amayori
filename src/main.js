@@ -616,6 +616,15 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
 
         await tempWin.loadURL(courseUrl);
 
+        // Some course pages render the unit list after load: wait for it (up to 10s)
+        for (let t = 0; t < 20; t++) {
+            const found = await tempWin.webContents.executeJavaScript(
+                `document.querySelectorAll('.unit-item__title a, a[href*="/course/units/"], a[href*="/units/"]').length`
+            ).catch(() => 0);
+            if (found > 0) break;
+            await new Promise(r => setTimeout(r, 500));
+        }
+
         // Extract Title and Units from page DOM
         const courseData = await tempWin.webContents.executeJavaScript(`(() => {
             let ldJsonScripts = document.querySelectorAll('script[type="application/ld+json"]');
@@ -654,6 +663,19 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
                     href: el.getAttribute('href')
                 });
             });
+
+            // Layout of Plus courses not redeemed yet: units only appear in the sidebar
+            if (units.length === 0) {
+                const sideUnits = document.querySelectorAll('li[class*="js_sidebar_course_unit_"] > a.item');
+                sideUnits.forEach((el, index) => {
+                    const titleEl = el.querySelector('.media-body');
+                    units.push({
+                        id: index,
+                        title: (titleEl ? titleEl.innerText : el.innerText).trim(),
+                        href: el.getAttribute('href')
+                    });
+                });
+            }
             
             return {
                 title,
@@ -662,6 +684,24 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
         })()`);
 
         if (!courseData || !courseData.units || courseData.units.length === 0) {
+            const diag = await tempWin.webContents.executeJavaScript(`(() => ({
+                url: location.href,
+                title: document.title,
+                hasBuyButton: !!document.querySelector('a[href*="add_to_cart"], a[href*="one_click_checkout"]'),
+                lessonLinks: document.querySelectorAll('a[href*="/lessons/"]').length
+            }))()`).catch(() => null);
+            try {
+                const html = await tempWin.webContents.executeJavaScript('document.documentElement.outerHTML');
+                const dumpPath = path.join(app.getPath('userData'), 'debug-course.html');
+                fs.writeFileSync(dumpPath, html);
+                logToUI(`Page HTML saved to: ${dumpPath}`);
+            } catch (e) {}
+            if (diag) {
+                logToUI(`Page loaded: ${diag.url} | "${diag.title}" | buy button: ${diag.hasBuyButton} | lesson links: ${diag.lessonLinks}`);
+            }
+            if (diag && diag.hasBuyButton) {
+                throw new Error("This course shows a purchase button: your logged-in account does not own it (or has no access). Check that it appears in your Domestika account and re-login if needed.");
+            }
             throw new Error("Could not find any units. Ensure you are logged in and have access to this course.");
         }
 
