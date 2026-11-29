@@ -590,6 +590,37 @@ async function fetchFromApi(apiUrl, acceptVersion, accessToken) {
 }
 
 // 4. Course Scraper
+// Reads the languages a video offers. Subtitles are listed in master.m3u8;
+// audio tracks are not, so each subtitle language is probed as an audio playlist.
+async function probeCourseLanguages(playbackURL) {
+    const result = { subtitles: [], audios: [] };
+    try {
+        const m = /^(https?:\/\/[^?]*\/videos\/\d+\/\d+\/\d+\/[0-9a-f]{32}\/)([^?]*)(\?.*)?$/.exec(playbackURL);
+        const master = await (await fetch(playbackURL)).text();
+        const re = /#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*?LANGUAGE="([^"]+)"[^\n]*?NAME="([^"]*)"/g;
+        let x;
+        while ((x = re.exec(master)) !== null) {
+            result.subtitles.push({ code: x[1], name: x[2] });
+        }
+        if (m) {
+            const candidates = new Set(['es', ...result.subtitles.map(l => l.code)]);
+            await Promise.all([...candidates].map(async (code) => {
+                try {
+                    const r = await fetch(`${m[1]}audios/${code}/playlist.m3u8${m[3] || ''}`);
+                    if (r.ok) {
+                        const sub = result.subtitles.find(l => l.code === code);
+                        result.audios.push({ code, name: sub ? sub.name : code });
+                    }
+                } catch (e) { /* not available */ }
+            }));
+            result.audios.sort((a, b) => a.name.localeCompare(b.name));
+        }
+    } catch (e) {
+        logToUI(`Could not read available languages: ${e.message}`);
+    }
+    return result;
+}
+
 ipcMain.handle('fetch-course', async (event, courseUrl) => {
     logToUI(`Fetching course page: ${courseUrl}`);
     const tempWin = new BrowserWindow({
@@ -797,12 +828,20 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
             }
         }
 
+        let languages = { subtitles: [], audios: [] };
+        const firstVideo = finalUnits.flatMap(u => u.videos).find(v => v.playbackURL);
+        if (firstVideo) {
+            languages = await probeCourseLanguages(firstVideo.playbackURL);
+            logToUI(`Languages: audio [${languages.audios.map(l => l.code).join(', ')}], subtitles [${languages.subtitles.map(l => l.code).join(', ')}]`);
+        }
+
         logToUI("Scraping completed!");
         return {
             success: true,
             course: {
                 title: courseData.title.replace(/[/\\?%*:|"<>]/g, '-'),
-                units: finalUnits
+                units: finalUnits,
+                languages
             }
         };
 
@@ -819,7 +858,8 @@ ipcMain.handle('fetch-course', async (event, courseUrl) => {
 let activeProcesses = [];
 let activeQueue = [];
 let isDownloading = false;
-let audioOnlyMode = false; // Download only the Spanish audio track (.m4a)
+let audioOnlyMode = false; // Download only the selected audio tracks (.m4a)
+let audioLangsMode = ['es']; // Audio languages to download / mux
 
 ipcMain.handle('start-download', async (event, params) => {
     if (isDownloading) {
@@ -827,8 +867,9 @@ ipcMain.handle('start-download', async (event, params) => {
         return { success: false, error: 'Queue is already running.' };
     }
 
-    const { courseTitle, lessons, subtitleLangs, transcode, useNvenc, concurrency, audioOnly } = params;
+    const { courseTitle, lessons, subtitleLangs, transcode, useNvenc, concurrency, audioOnly, audioLangs } = params;
     audioOnlyMode = !!audioOnly;
+    audioLangsMode = Array.isArray(audioLangs) ? audioLangs : ['es'];
     activeQueue = [...lessons]; // Array of { id, unitTitle, sectionTitle, videoTitle, playbackURL, index }
     isDownloading = true;
     activeProcesses = [];
@@ -858,8 +899,11 @@ ipcMain.handle('stop-download', () => {
 
 ipcMain.handle('redownload-lesson', async (event, params) => {
     // Redownload single file helper
-    const { courseTitle, lesson, subtitleLangs, transcode, useNvenc, audioOnly } = params;
-    if (!isDownloading) audioOnlyMode = !!audioOnly;
+    const { courseTitle, lesson, subtitleLangs, transcode, useNvenc, audioOnly, audioLangs } = params;
+    if (!isDownloading) {
+        audioOnlyMode = !!audioOnly;
+        audioLangsMode = Array.isArray(audioLangs) ? audioLangs : ['es'];
+    }
     logToUI(`Starting redownload for lesson: ${lesson.videoTitle}`);
     
     // Push single lesson to the queue
@@ -973,9 +1017,12 @@ function downloadTaskPromise(task, courseTitle, subtitleLangs, transcode, useNve
         // .../videos/000/043/088/<hash>/audios/es/playlist.m3u8?<ts>
         // (the master playlist declares an audio group but lists no tracks)
         const urlMatch = /^(https?:\/\/[^?]*\/videos\/\d+\/\d+\/\d+\/[0-9a-f]{32}\/)([^?]*)(\?.*)?$/.exec(task.playbackURL);
-        const spanishAudioUrl = urlMatch
-            ? `${urlMatch[1]}audios/es/playlist.m3u8${urlMatch[3] || ''}`
+        const audioUrlFor = (lang) => urlMatch
+            ? `${urlMatch[1]}audios/${lang}/playlist.m3u8${urlMatch[3] || ''}`
             : null;
+        // No audio language selected = keep the video's original audio
+        const audioLangs = audioLangsMode.slice();
+        const canFetchAudio = !!urlMatch && audioLangs.length > 0;
 
         const baseArgs = (url, name) => [
             url,
@@ -1029,52 +1076,67 @@ function downloadTaskPromise(task, courseTitle, subtitleLangs, transcode, useNve
         (async () => {
             try {
                 if (audioOnlyMode) {
-                    // Spanish audio only (.m4a)
-                    const args = baseArgs(spanishAudioUrl || task.playbackURL, saveName);
-                    if (!spanishAudioUrl) args.push('-dv', 'for=all', '-sa', 'lang="es|spa":for=best');
-                    await runDownloader(args, 'Downloading audio...', 0, 100);
+                    // Selected audio tracks only (.m4a, one file per language)
+                    const onlyLangs = audioLangs.length ? audioLangs : ['es'];
+                    for (let i = 0; i < onlyLangs.length; i++) {
+                        const lang = onlyLangs[i];
+                        const from = 100 * i / onlyLangs.length;
+                        const to = 100 * (i + 1) / onlyLangs.length;
+                        const name = onlyLangs.length > 1 ? `${saveName}.${lang}` : saveName;
+                        const args = baseArgs(urlMatch ? audioUrlFor(lang) : task.playbackURL, name);
+                        if (!urlMatch) args.push('-dv', 'for=all', '-sa', `lang="${lang}":for=best`);
+                        await runDownloader(args, `Downloading audio (${lang})...`, from, to);
+                    }
                     resolve();
                     return;
                 }
 
                 // Video (+ subtitles)
                 const args = [...baseArgs(task.playbackURL, saveName), '-sv', 'res="1080*":for=best'];
-                if (!spanishAudioUrl) args.push('-sa', 'lang="es|spa":for=best');
+                if (!urlMatch && audioLangs.length) args.push('-sa', `lang="${audioLangs.join('|')}":for=best`);
                 if (subtitleLangs && subtitleLangs.length > 0) {
                     args.push('--auto-subtitle-fix', '--sub-format', 'SRT');
                     args.push('--select-subtitle', subtitleLangs.includes('all')
                         ? 'all'
                         : `lang=${subtitleLangs.join('|')}:for=all`);
                 }
-                await runDownloader(args, 'Downloading video...', 0, spanishAudioUrl ? 85 : 100);
+                await runDownloader(args, 'Downloading video...', 0, canFetchAudio ? 70 : 100);
 
-                // Spanish audio track, muxed into the video
-                if (spanishAudioUrl) {
+                // Selected audio tracks, muxed into the video (replacing the original audio)
+                if (canFetchAudio) {
                     const videoFile = path.join(saveDir, `${saveName}.mp4`);
-                    const audioName = `${saveName}.es-audio`;
-                    const audioFile = path.join(saveDir, `${audioName}.m4a`);
-                    const muxFile = path.join(saveDir, `${saveName}.es-mux.mp4`);
+                    const muxFile = path.join(saveDir, `${saveName}.mux.mp4`);
+                    const audioFiles = [];
                     try {
-                        await runDownloader(baseArgs(spanishAudioUrl, audioName), 'Downloading Spanish audio...', 85, 95);
+                        for (let i = 0; i < audioLangs.length; i++) {
+                            const lang = audioLangs[i];
+                            const audioName = `${saveName}.${lang}-audio`;
+                            const from = 70 + 25 * i / audioLangs.length;
+                            const to = 70 + 25 * (i + 1) / audioLangs.length;
+                            await runDownloader(baseArgs(audioUrlFor(lang), audioName), `Downloading audio (${lang})...`, from, to);
+                            audioFiles.push({ lang, file: path.join(saveDir, `${audioName}.m4a`) });
+                        }
                         if (mainWindow) {
                             mainWindow.webContents.send('download-progress', {
-                                id: task.id, status: 'Muxing Spanish audio...', progress: 96, speed: '', eta: ''
+                                id: task.id, status: 'Muxing audio...', progress: 96, speed: '', eta: ''
                             });
                         }
-                        await execFilePromise('ffmpeg', [
-                            '-y', '-i', videoFile, '-i', audioFile,
-                            '-map', '0:v:0', '-map', '1:a:0',
-                            '-c', 'copy', '-disposition:a:0', 'default',
-                            muxFile
-                        ]);
+                        const ffArgs = ['-y', '-i', videoFile];
+                        audioFiles.forEach(a => ffArgs.push('-i', a.file));
+                        ffArgs.push('-map', '0:v:0');
+                        audioFiles.forEach((a, i) => ffArgs.push('-map', `${i + 1}:a:0`));
+                        ffArgs.push('-c', 'copy');
+                        audioFiles.forEach((a, i) => ffArgs.push(`-metadata:s:a:${i}`, `language=${a.lang.slice(0, 2)}`));
+                        ffArgs.push('-disposition:a:0', 'default', muxFile);
+                        await execFilePromise('ffmpeg', ffArgs);
                         fs.unlinkSync(videoFile);
                         fs.renameSync(muxFile, videoFile);
-                        logToUI(`Spanish audio added to ${task.videoTitle}`);
+                        logToUI(`Audio (${audioLangs.join(', ')}) added to ${task.videoTitle}`);
                     } catch (audioErr) {
-                        logToUI(`Could not add Spanish audio to ${task.videoTitle}: ${audioErr.message} (kept original audio)`);
+                        logToUI(`Could not add audio to ${task.videoTitle}: ${audioErr.message} (kept original audio)`);
                         if (fs.existsSync(muxFile)) fs.unlinkSync(muxFile);
                     } finally {
-                        if (fs.existsSync(audioFile)) fs.unlinkSync(audioFile);
+                        audioFiles.forEach(a => { if (fs.existsSync(a.file)) fs.unlinkSync(a.file); });
                     }
                 }
             } catch (err) {

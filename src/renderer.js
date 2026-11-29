@@ -396,7 +396,49 @@ btnFetchCourse.addEventListener('click', async () => {
     }
 });
 
+function buildLangGrid(grid, inputName, langs, selected, extra) {
+    grid.innerHTML = '';
+    const items = [...langs.map(l => ({ code: l.code, label: `${l.name} (${l.code})` })), ...(extra || [])];
+    items.forEach(item => {
+        const label = document.createElement('label');
+        label.className = 'checkbox-container';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.name = inputName;
+        input.value = item.code;
+        input.checked = selected.includes(item.code);
+        const mark = document.createElement('span');
+        mark.className = 'checkmark';
+        label.appendChild(input);
+        label.appendChild(mark);
+        label.appendChild(document.createTextNode(' ' + item.label));
+        grid.appendChild(label);
+    });
+}
+
+function renderLanguages(languages) {
+    if (!languages) return;
+    if (languages.subtitles && languages.subtitles.length) {
+        const current = [...document.querySelectorAll('input[name="sub-lang"]:checked')].map(c => c.value);
+        buildLangGrid(document.getElementById('sub-lang-grid'), 'sub-lang', languages.subtitles, current,
+            [{ code: 'all', label: 'All Available' }]);
+    }
+    if (languages.audios && languages.audios.length) {
+        let saved = [];
+        try { saved = JSON.parse(localStorage.getItem('audioLangs') || '[]'); } catch (e) { /* ignore */ }
+        if (!saved.length) saved = [...document.querySelectorAll('input[name="audio-lang"]:checked')].map(c => c.value);
+        buildLangGrid(document.getElementById('audio-lang-grid'), 'audio-lang', languages.audios, saved);
+    }
+}
+
+function getSelectedAudioLangs() {
+    const langs = [...document.querySelectorAll('input[name="audio-lang"]:checked')].map(c => c.value);
+    try { localStorage.setItem('audioLangs', JSON.stringify(langs)); } catch (e) { /* ignore */ }
+    return langs;
+}
+
 function renderCourseDetails(course) {
+    renderLanguages(course.languages);
     scrapedCourseContainer.classList.remove('hidden');
     courseTitleLbl.innerText = course.title;
     
@@ -582,6 +624,7 @@ btnStartDownloadQueue.addEventListener('click', async () => {
         transcode: transcodeVal,
         useNvenc: nvencVal,
         audioOnly: audioOnlyVal,
+        audioLangs: getSelectedAudioLangs(),
         concurrency: concurrencyVal
     });
     
@@ -895,7 +938,8 @@ function redownloadSingleFile(courseTitle, sectionTitle, unitTitle, fileName) {
         subtitleLangs: subLangs,
         transcode: transcodeVal,
         useNvenc: nvencVal,
-        audioOnly: audioOnlyVal
+        audioOnly: audioOnlyVal,
+        audioLangs: getSelectedAudioLangs()
     });
 }
 

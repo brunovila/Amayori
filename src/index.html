@@ -233,7 +233,7 @@
                                 </div>
                                 <div class="form-group">
                                     <label>Subtitle Languages</label>
-                                    <div class="subtitles-selection-grid">
+                                    <div class="subtitles-selection-grid" id="sub-lang-grid">
                                         <label class="checkbox-container">
                                             <input type="checkbox" name="sub-lang" value="en" checked>
                                             <span class="checkmark"></span> English (en)
@@ -266,12 +266,23 @@
                                 </div>
 
                                 <div class="form-group">
+                                    <label>Audio Languages</label>
+                                    <div class="subtitles-selection-grid" id="audio-lang-grid">
+                                        <label class="checkbox-container">
+                                            <input type="checkbox" name="audio-lang" value="es" checked>
+                                            <span class="checkmark"></span> Spanish (es)
+                                        </label>
+                                    </div>
+                                    <p class="input-hint">The video's original audio is replaced by the selected tracks. Fetch a course to see the languages it offers.</p>
+                                </div>
+
+                                <div class="form-group">
                                     <label class="switch-container">
                                         <input type="checkbox" id="chk-audio-only">
                                         <span class="switch-slider"></span>
-                                        <span class="switch-label">Audio only (Spanish track)</span>
+                                        <span class="switch-label">Audio only</span>
                                     </label>
-                                    <p class="input-hint">Downloads only the Spanish audio (.m4a), no video.</p>
+                                    <p class="input-hint">Downloads only the selected audio tracks (.m4a), no video.</p>
                                 </div>
 
                                 <div class="form-group">
